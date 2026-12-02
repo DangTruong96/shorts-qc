@@ -138,14 +138,21 @@ white-edge gate). For each sampled frame the mean Rec. 601 luma is
 computed; a frame at or below luma 12 counts as black, and a run of N
 black frames is N × 0.5 s of black picture. Consecutive frames are
 also compared by mean absolute per-channel difference: a difference
-at or below 1 (of 255) is a "frozen step", and a run of M frozen steps
-is M × 0.5 s during which the picture provably did not change.
+at or below 1 (of 255) is a "frozen step" — but a step alone does not
+extend a frozen run. Each frame must also be within 0.25 of the run's
+FIRST frame, so a run means the picture stayed the same, not that it
+merely crept: a slow zoom/pan over a flat panel moves pixels by less
+than 1 in any single 0.5 s step, yet drifts steadily, and chaining
+steps alone used to report such a video "frozen" for its whole
+length. A truly repeated frame stays at ~0.0 from the run start, so
+a real hang is still caught exactly.
 
-The freeze epsilon is deliberately tiny. A slow zoompan over a still
-panel — the normal look of illustrated shorts — moves pixels
-measurably between samples half a second apart; a truly repeated
-frame does not. Likewise, short black transitions under the limit
-are normal editing and pass.
+The freeze epsilon is deliberately tiny. Short black transitions
+under the limit are normal editing and pass. One known boundary: a
+drift so slow its total change stays under the bound over minutes
+(e.g. a 3% zoom stretched over a minute, whose sampled frames are
+bit-identical for seconds at a time) still reads as frozen — that is
+the sampling floor of this gate.
 
 **Flags.**
 

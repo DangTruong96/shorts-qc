@@ -3,6 +3,30 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.6] - 2026-12-02
+
+### Fixed
+
+- **A slow zoom/pan over a flat panel no longer fails the
+  freeze-black gate as "frozen".** The gate compared each sampled
+  frame only with its predecessor (mean absolute difference at or
+  below 1 of 255 counts as a "frozen step"), so a slow Ken Burns
+  zoom over flat illustration art — sub-pixel edge motion per 0.5 s
+  step, vast flat areas — chained into a "frozen picture for 29.5 s"
+  verdict on a video that was visibly moving the whole time. A
+  10% zoom over a 5 s scene, a 20% zoom over 10 s, and a 10% zoom
+  over 30 s all failed before this fix. A frozen run now also
+  requires every frame to stay within 0.25 of the run's FIRST frame,
+  so accumulating drift breaks the run: all of those zooms pass now,
+  while a truly repeated frame (measured 0.000, including after a
+  re-encode) is still caught — a 4 s static frame still fails, and
+  the demo `stuck.mp4` verdict is unchanged. The 0.25 drift bound is
+  documented in `docs/USAGE.md` together with the known boundary it
+  leaves: a drift so slow its total change stays under the bound
+  over minutes (e.g. a 3% zoom stretched over a minute, whose
+  sampled frames are bit-identical for seconds at a time) still
+  reads as frozen — that is the sampling floor of this gate.
+
 ## [0.2.5] - 2026-11-20
 
 ### Fixed

@@ -55,6 +55,9 @@ FRAME_SAMPLE_FPS = 2.0         # sampling rate for the freeze/black gate
 FRAME_SAMPLE_WIDTH = 96        # sampled frames are scaled to this width (px)
 BLACK_LUMA_MAX = 12.0          # mean luma (0..255) at/below = black frame
 FREEZE_EPSILON = 1.0           # mean abs pixel diff at/below = same picture
+FREEZE_DRIFT_EPSILON = 0.25    # ...and within a frozen run, a frame must
+                               # stay this close to the run's FIRST frame
+                               # (see analyze_frame_series)
 DEFAULT_MAX_BLACK = 1.5        # seconds of continuous black tolerated
 DEFAULT_MAX_FREEZE = 3.0       # seconds of frozen picture tolerated
 
@@ -664,17 +667,50 @@ def analyze_frame_series(frames: list[tuple[int, int, bytes]],
 
     Pure function (no ffmpeg) so it is unit-testable on synthetic frames.
     A run of N black frames is N * interval seconds of black picture.
-    A run of M consecutive "same as the previous frame" steps is
-    M * interval seconds during which the picture provably did not
-    change (a frozen segment of M + 1 frames spans at least that long).
+    A frozen run is a run of frames that are all the SAME picture: a
+    step extends the run only when the new frame is within
+    FREEZE_EPSILON of its predecessor AND within FREEZE_DRIFT_EPSILON
+    of the run's first frame. The second condition is what makes slow
+    motion count as motion: a slow zoom/pan over a flat panel moves
+    pixels by less than the step epsilon in any single 0.5 s step
+    (sub-pixel edge motion, vast flat areas), so chaining steps alone
+    called a visibly moving video "frozen for 29.5 s" — yet the
+    picture drifts steadily, and the drift from the run's start breaks
+    the run within a couple of seconds. The drift bound is a quarter
+    of the step epsilon: a truly repeated frame stays at ~0.0 from the
+    run start (measured, including after a re-encode), so a real hang
+    is still caught exactly, while scene-length and 30 s slow zooms
+    accumulate past 0.25 quickly. (A drift so slow its total change
+    stays under the bound over minutes — e.g. a 3% zoom stretched
+    over a minute, whose sampled frames are bit-identical for seconds
+    at a time — still reads as frozen; that is the sampling floor of
+    this gate.)
     """
     lumas = [frame_mean_luma(w, h, rgb) for (w, h, rgb) in frames]
     black_flags = [luma <= BLACK_LUMA_MAX for luma in lumas]
     b_start, b_len = _longest_run(black_flags)
-    frozen_steps = [
-        frame_mean_abs_diff(frames[i][2], frames[i - 1][2]) <= FREEZE_EPSILON
-        for i in range(1, len(frames))
-    ]
+    frozen_steps: list[bool] = []
+    run_start = 0
+    for i in range(1, len(frames)):
+        step_same = (
+            frame_mean_abs_diff(frames[i][2], frames[i - 1][2])
+            <= FREEZE_EPSILON
+        )
+        if not step_same:
+            frozen_steps.append(False)
+            run_start = i
+            continue
+        # Same picture as the run's first frame, within a tighter bound:
+        # the picture must not have drifted, not merely crept.
+        drift_same = (
+            frame_mean_abs_diff(frames[i][2], frames[run_start][2])
+            <= FREEZE_DRIFT_EPSILON
+        )
+        if drift_same:
+            frozen_steps.append(True)
+        else:
+            frozen_steps.append(False)
+            run_start = i
     f_start, f_len = _longest_run(frozen_steps)
     return {
         "frames": len(frames),
@@ -703,10 +739,13 @@ def gate_freeze_black(video: Path, max_black: float,
     ffmpeg pass, then analysed by analyze_frame_series.
 
     The freeze epsilon is deliberately tiny (a mean per-channel
-    difference of 1 out of 255): a slow zoompan over a still panel —
-    the normal look of this pipeline — moves pixels measurably at this
-    sampling rate, while a truly repeated frame does not. Short black
-    transitions under --max-black are likewise tolerated.
+    difference of 1 out of 255). A frozen run additionally requires
+    every frame to stay within 0.25 of the run's FIRST frame:
+    a slow zoom/pan over a flat panel moves pixels by less than the
+    epsilon in any single 0.5 s step, but the picture still drifts —
+    chaining steps alone used to call such a video frozen for its
+    whole length. Short black transitions under --max-black are
+    likewise tolerated.
     """
     ffmpeg = _require_binary("ffmpeg")
     interval = 1.0 / FRAME_SAMPLE_FPS

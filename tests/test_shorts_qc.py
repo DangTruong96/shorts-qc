@@ -211,6 +211,82 @@ class FrameSeriesTests(unittest.TestCase):
         self.assertEqual(report["freeze"]["longest_seconds"], 0.5)
 
 
+class QaRound4SlowMotionFreezeTests(unittest.TestCase):
+    """QA-loop round 4: a slow zoom/pan over a flat panel was reported
+    "frozen" for its whole length. Each 0.5 s step moves pixels by
+    less than FREEZE_EPSILON (sub-pixel edge motion, vast flat areas),
+    so chaining steps alone built one endless frozen run — while the
+    picture drifts steadily. A frozen run must now also stay within
+    the epsilon of the run's FIRST frame, so accumulating drift breaks
+    it. The drifting frames below creep by 0.5 grey levels per step
+    (every step alone is "the same picture"), exactly the shape of a
+    slow Ken Burns zoom sampled at 2 fps."""
+
+    def drifting_frame(self, k):
+        """10x10 frame whose grey level creeps up 0.5 per step."""
+        base = 80 + k // 2
+        bump = 1 if k % 2 == 1 else 0
+
+        def pixel_fn(x, y):
+            idx = y * 10 + x
+            v = base + (bump if idx < 50 else 0)
+            return (v, v, v)
+
+        return sq.parse_ppm_bytes(make_ppm(10, 10, pixel_fn))
+
+    def test_slow_drift_is_not_frozen(self):
+        # 10 frames, 9 steps of 0.5 each: step-only chaining would call
+        # this frozen for 4.5 s (over the 3.0 s limit); the drift from
+        # each run's start exceeds the 0.25 bound at the first step,
+        # so no frozen step survives at all.
+        frames = [self.drifting_frame(k) for k in range(10)]
+        report = sq.analyze_frame_series(frames, interval=0.5)
+        self.assertEqual(report["freeze"]["longest_seconds"], 0.0)
+        self.assertIsNone(report["freeze"]["longest_at"])
+
+    def test_drift_break_restarts_run_with_correct_start(self):
+        # Drift, then a genuinely frozen tail: the tail must still be
+        # measured as frozen, starting where the drift stopped.
+        frames = [self.drifting_frame(k) for k in range(4)]
+        frames += [solid_frame(82)] * 8
+        report = sq.analyze_frame_series(frames, interval=0.5)
+        self.assertEqual(report["freeze"]["longest_seconds"], 3.5)
+        # The frozen segment starts at frame 4 (t = 2.0 s), the first
+        # solid frame: frame 3 is already 0.5 away from the tail, past
+        # the 0.25 drift bound, so it is not part of the run.
+        self.assertEqual(report["freeze"]["longest_at"], 2.0)
+
+    def test_drift_within_epsilon_is_still_frozen(self):
+        # Drift that never leaves the 0.25 bound is still "the same
+        # picture": one fine step (0.25), then held.
+        frames = [self.fine_drifting_frame(0), self.fine_drifting_frame(1)]
+        frames += [self.fine_drifting_frame(1)] * 6
+        report = sq.analyze_frame_series(frames, interval=0.5)
+        self.assertEqual(report["freeze"]["longest_seconds"], 3.5)
+        self.assertEqual(report["freeze"]["longest_at"], 0.0)
+
+    def fine_drifting_frame(self, k):
+        """10x10 frame creeping by only 0.25 grey levels per step."""
+        base = 80 + k // 4
+        bumped = 25 * (k % 4)
+
+        def pixel_fn(x, y):
+            idx = y * 10 + x
+            v = base + (1 if idx < bumped else 0)
+            return (v, v, v)
+
+        return sq.parse_ppm_bytes(make_ppm(10, 10, pixel_fn))
+
+    def test_fine_drift_is_not_frozen(self):
+        # An even slower creep (0.25 per step — the shape of a 5% zoom
+        # stretched over 30 s) still accumulates past the 0.25 drift
+        # bound within a step or two, so no run reaches the limit.
+        # Step-only chaining would call this frozen for 6.0 s.
+        frames = [self.fine_drifting_frame(k) for k in range(13)]
+        report = sq.analyze_frame_series(frames, interval=0.5)
+        self.assertEqual(report["freeze"]["longest_seconds"], 0.5)
+
+
 class ProbeStreamTests(unittest.TestCase):
     """probe_video stream selection (ffprobe stubbed: no ffmpeg needed)."""
 
