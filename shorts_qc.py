@@ -78,7 +78,41 @@ def _require_binary(name: str) -> str:
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # errors="replace": ffmpeg echoes the file name and container
+    # metadata into stderr, and either can carry bytes that are not
+    # valid UTF-8 (a file named with a raw 0xff byte crashed the whole
+    # check with a UnicodeDecodeError traceback from subprocess).
+    # Replacement characters in echoed text are harmless: every parser
+    # below anchors on ASCII log prefixes.
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          errors="replace", check=False)
+
+
+_OUTPUT_HEADER_RE = re.compile(r"^Output #0", re.MULTILINE)
+
+
+def _filter_log_text(stderr_text: str) -> str:
+    """The part of ffmpeg stderr where filter log lines can appear.
+
+    Everything before the "Output #0" header is the Input section:
+    the file name and container metadata echoed back. Both are
+    attacker-controlled text — a file name containing a newline can
+    put a perfectly formed "[Parsed_silencedetect_0 @ 0x1]
+    silence_end: ..." line at column 0 there, and metadata values
+    are echoed the same way. Filter lines only ever appear after
+    the Output header, so parsers are fed only that part. (Text
+    without an Output header — unit-test snippets — is returned
+    whole; the gates additionally refuse to measure a run ffmpeg
+    itself failed, which is the only real case with no header.)
+    The LAST header wins: a newline in the file name can also fake
+    an "Output #0" line inside the Input section, but the real one
+    always comes after it, and metadata copied into the Output
+    section is indented, never at column 0.
+    """
+    headers = list(_OUTPUT_HEADER_RE.finditer(stderr_text))
+    if not headers:
+        return stderr_text
+    return stderr_text[headers[-1].start():]
 
 
 # --------------------------------------------------------------------------
@@ -155,10 +189,10 @@ def probe_video(video: Path) -> dict:
     ffprobe = _require_binary("ffprobe")
     proc = _run([
         ffprobe, "-v", "error",
-        "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate",
+        "-show_entries", "stream=index,codec_type,width,height,avg_frame_rate,r_frame_rate",
         "-show_entries", "stream_side_data=rotation",
         "-show_entries", "stream_tags=rotate",
-        "-show_entries", "stream_disposition=attached_pic",
+        "-show_entries", "stream_disposition=attached_pic,default",
         "-show_entries", "format=duration",
         "-of", "json",
         str(video),
@@ -171,9 +205,30 @@ def probe_video(video: Path) -> dict:
         duration = float(data["format"]["duration"])
     except (ValueError, KeyError, IndexError) as exc:
         raise ToolError(f"could not parse ffprobe output for {video}: {exc}") from exc
-    stream = next((s for s in streams
-                   if s.get("codec_type") == "video"
-                   and not _is_attached_pic(s)), None)
+    # Pick the stream ffmpeg itself would decode in the frame gates:
+    # the default-disposition video stream, else the largest picture.
+    # Taking simply the FIRST video stream disagreed with the gates
+    # on multi-stream files (a small portrait preview track first, the
+    # real landscape picture second/default): probe passed --expect
+    # 9:16 on a stream nobody was measuring.
+    candidates = [s for s in streams
+                  if s.get("codec_type") == "video"
+                  and not _is_attached_pic(s)]
+
+    def _area(s: dict) -> int:
+        try:
+            return int(s.get("width") or 0) * int(s.get("height") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    stream = max(
+        candidates,
+        key=lambda s: (
+            (s.get("disposition") or {}).get("default") == 1,
+            _area(s),
+        ),
+        default=None,
+    )
     if stream is None:
         raise ToolError(
             f"no video stream found in {video} "
@@ -187,6 +242,16 @@ def probe_video(video: Path) -> dict:
     if rotation in (90, 270):
         width, height = height, width
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    # Container duration metadata can lie in either direction (a
+    # patched mvhd/tkhd/mdhd claimed 2.0 s for a 9 s file, and the
+    # dead-air gate then clipped a real 3 s gap to the "inside" of a
+    # 2 s file and passed it). Packet timestamps are the media
+    # itself; when they span a positive length, they win over the
+    # format header. Demuxing only — no decode — so this stays cheap
+    # next to the gates that decode the whole file anyway.
+    span = _packet_span(ffprobe, video, streams)
+    if span:
+        duration = span
 
     fps = 0.0
     for key in ("avg_frame_rate", "r_frame_rate"):
@@ -217,6 +282,54 @@ def probe_video(video: Path) -> dict:
         "has_audio": has_audio,
         "rotation": rotation,
     }
+
+
+def _packet_span(ffprobe: str, video: Path, streams: list) -> float | None:
+    """Media length from audio/video packet timestamps, or None.
+
+    Span of (max packet end - min packet start), so a broadcast-style
+    start offset does not inflate it; a small negative start (AAC
+    priming) is clamped to 0. Returns None when ffprobe cannot list
+    packets or none carry timestamps — callers fall back to the
+    container's claimed duration.
+    """
+    types = {}
+    for pos, s in enumerate(streams):
+        try:
+            types[int(s.get("index", pos))] = s.get("codec_type")
+        except (TypeError, ValueError):
+            types[pos] = s.get("codec_type")
+    proc = _run([
+        ffprobe, "-v", "error",
+        "-show_entries", "packet=stream_index,pts_time,duration_time",
+        "-of", "csv=p=0",
+        str(video),
+    ])
+    if proc.returncode != 0:
+        return None
+    min_pts = None
+    max_end = None
+    for line in proc.stdout.splitlines():
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            if types.get(int(parts[0])) not in ("audio", "video"):
+                continue
+            pts = float(parts[1])
+            dur = float(parts[2]) if len(parts) > 2 and parts[2] else 0.0
+        except ValueError:
+            continue
+        if not (math.isfinite(pts) and math.isfinite(dur)):
+            continue
+        min_pts = pts if min_pts is None else min(min_pts, pts)
+        end = pts + max(dur, 0.0)
+        max_end = end if max_end is None else max(max_end, end)
+    if min_pts is None or max_end is None:
+        return None
+    start = min_pts if min_pts >= 0 or max_end <= 0 else 0.0
+    span = max_end - start
+    return span if span > 0 else None
 
 
 def gate_probe(video: Path, expect: str | None) -> tuple[GateResult, dict]:
@@ -262,6 +375,20 @@ _LOUDNORM_SUMMARY_KEYS = (
 # measurement and pass a file with no audio at all.
 _VOLUMEDETECT_MEAN_RE = re.compile(
     r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB")
+# A filter's own log line starts with its bracketed prefix at column 0
+# (or right after a \r progress update). Merely CONTAINING the filter
+# name is not enough: a file named "volumedetect mean_volume: -20.0
+# dB.mp4" is echoed in the Input line, which then contains both the
+# name and a measurement — and passed a file with no audio at all.
+# Metadata values are echoed indented ("    title : ..."), so the
+# column-0 anchor rejects those too.
+_FILTER_PREFIX = r"(?:^|\r)\[(?:Parsed_)?{name}(?:_\d+)? @ [^\]]+\]"
+_VOLUMEDETECT_PREFIX_RE = re.compile(
+    _FILTER_PREFIX.format(name="volumedetect"), re.MULTILINE)
+_SILENCEDETECT_PREFIX_RE = re.compile(
+    _FILTER_PREFIX.format(name="silencedetect"), re.MULTILINE)
+_LOUDNORM_PREFIX_RE = re.compile(
+    _FILTER_PREFIX.format(name="loudnorm"), re.MULTILINE)
 
 
 def _parse_volumedetect_mean(stderr_text: str) -> float | None:
@@ -272,7 +399,7 @@ def _parse_volumedetect_mean(stderr_text: str) -> float | None:
     contain a "mean_volume: ... dB" string.
     """
     for line in stderr_text.splitlines():
-        if "volumedetect" not in line:
+        if not _VOLUMEDETECT_PREFIX_RE.search(line):
             continue
         match = _VOLUMEDETECT_MEAN_RE.search(line)
         if match:
@@ -289,8 +416,17 @@ def _parse_loudnorm_summary(stderr_text: str) -> dict | None:
     carrying the loudnorm summary keys counts, and the last such
     block wins.
     """
+    # The summary block must follow loudnorm's own log prefix line.
+    # Requiring all summary keys was not enough: a file NAMED with a
+    # complete summary blob (every key present) was echoed in the
+    # Input line and accepted as the measurement, passing a file
+    # with no audio stream at all.
+    prefixes = list(_LOUDNORM_PREFIX_RE.finditer(stderr_text))
+    if not prefixes:
+        return None
     found = None
-    for match in _LOUDNORM_JSON_RE.finditer(stderr_text):
+    for match in _LOUDNORM_JSON_RE.finditer(
+            stderr_text, prefixes[-1].end()):
         try:
             candidate = json.loads(match.group(0))
         except ValueError:
@@ -308,7 +444,8 @@ def gate_loudness(video: Path, min_lufs: float, max_lufs: float) -> GateResult:
         ffmpeg, "-hide_banner", "-i", str(video),
         "-vn", "-af", "loudnorm=print_format=json", "-f", "null", "-",
     ])
-    measured = _parse_loudnorm_summary(proc.stderr)
+    measured = (_parse_loudnorm_summary(_filter_log_text(proc.stderr))
+                if proc.returncode == 0 else None)
     if measured is not None:
         try:
             lufs = float(measured["input_i"])
@@ -333,7 +470,8 @@ def gate_loudness(video: Path, min_lufs: float, max_lufs: float) -> GateResult:
         ffmpeg, "-hide_banner", "-i", str(video),
         "-vn", "-af", "volumedetect", "-f", "null", "-",
     ])
-    mean = _parse_volumedetect_mean(proc.stderr)
+    mean = (_parse_volumedetect_mean(_filter_log_text(proc.stderr))
+            if proc.returncode == 0 else None)
     if mean is not None:
         return GateResult("loudness", "pass",
                             f"loudnorm unavailable; volumedetect mean_volume {mean} dB "
@@ -391,7 +529,7 @@ def parse_silence_gaps(stderr_text: str, duration: float | None = None) -> list[
     gaps: list[dict] = []
     pending_start: float | None = None
     for line in stderr_text.splitlines():
-        if "silencedetect" not in line:
+        if not _SILENCEDETECT_PREFIX_RE.search(line):
             continue
         start_match = _SILENCE_START_RE.search(line)
         if start_match:
@@ -433,14 +571,24 @@ def gate_dead_air(video: Path, total_duration: float, max_gap: float,
         "-vn", "-af", f"silencedetect=noise={DEFAULT_SILENCE_NOISE}:d={DEFAULT_SILENCE_MIN_DURATION}",
         "-f", "null", "-",
     ])
-    # The container's duration can lie (bad metadata); ffmpeg's own
-    # progress timecode says how much media it really processed.
-    # Never judge gaps against an end point past that.
-    media_end = _last_timecode(proc.stderr)
-    eff_duration = total_duration
-    if media_end:
-        eff_duration = min(total_duration, media_end)
-    gaps = parse_silence_gaps(proc.stderr, duration=eff_duration)
+    if proc.returncode != 0:
+        # ffmpeg failed to decode the audio at all: zero parsed gaps
+        # here is absence of evidence, not evidence of no silence.
+        return GateResult(
+            "dead-air", "error",
+            "silence detection failed (ffmpeg could not decode the "
+            "audio stream)",
+            {"max_gap": max_gap, "all_gaps": [],
+             "stderr_tail": proc.stderr.strip()[-200:]})
+    log_text = _filter_log_text(proc.stderr)
+    # The container's duration can lie in either direction (bad
+    # metadata); ffmpeg's own progress timecode says how much media
+    # it really processed, so it wins over the claimed duration —
+    # taking min() let a file claiming 2.0 s hide a real 3 s gap at
+    # 3-6 s inside the "edges" of the claimed length.
+    media_end = _last_timecode(log_text)
+    eff_duration = media_end if media_end else total_duration
+    gaps = parse_silence_gaps(log_text, duration=eff_duration)
 
     # Ignore silence that only touches the first / last 0.3 s (normal
     # head/tail padding): clip every gap to the "inside" of the file and

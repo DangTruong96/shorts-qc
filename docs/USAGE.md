@@ -31,8 +31,12 @@ a square test render mixed up with the final 9:16 export. Without an
 explicit expectation the gate only reports facts; with `--expect` it
 fails on a mismatch (tolerance ±0.02 on the ratio).
 
-**How it works.** `ffprobe` on the first video stream: width, height,
-frame rate, container duration, derived orientation and aspect ratio.
+**How it works.** `ffprobe` on the video stream ffmpeg itself would
+decode (the default-disposition stream, else the largest picture —
+cover-art streams excluded): width, height, frame rate, derived
+orientation and aspect ratio. Duration comes from the audio/video
+packet timestamps when they are available, not the container header,
+whose claimed duration can lie in either direction.
 
 **Flags.** `--expect 9:16` or `--expect 16:9` (optional; default: no
 expectation).

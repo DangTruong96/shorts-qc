@@ -3,6 +3,44 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.7] - 2026-12-14
+
+### Fixed
+
+- **File names and container metadata can no longer forge
+  measurements.** The v0.2.5 anchors only required a stderr line to
+  *contain* the filter name or the loudnorm summary keys, so putting
+  those words in the file name bypassed them: a video-only file named
+  with a complete loudnorm summary blob, or
+  `volumedetect mean_volume: -20.0 dB.mp4`, passed the loudness gate;
+  `silencedetect silence_end: 6.0 | silence_duration: 3.0.mp4` (or the
+  same text in a `title` metadata value, or a newline in the file name
+  forging a whole filter log line) failed a clean file for phantom
+  dead air. Filter log lines are now anchored on their bracketed
+  prefix at column 0, the loudnorm summary must follow loudnorm's own
+  log line, and only stderr after ffmpeg's `Output #0` header is
+  parsed at all — everything before it is the echoed name/metadata.
+  A run ffmpeg itself failed is no longer measured, and the dead-air
+  gate now reports `error` (not a vacuous pass) when ffmpeg cannot
+  decode the audio.
+- **Probe describes the stream the other gates measure.** It reported
+  the *first* video stream while ffmpeg decodes the
+  default-disposition stream (else the largest picture), so a file
+  with a small portrait preview track first and the real landscape
+  picture second passed `--expect 9:16` on a stream nobody measured.
+  Probe now selects the stream the same way ffmpeg does.
+- **A container claiming a shorter duration can no longer hide dead
+  air.** Duration metadata patched to 2.0 s on a 9 s file made the
+  dead-air gate clip a real 3 s gap into the claimed file's edges and
+  pass it. Probe duration now comes from the audio/video packet
+  timestamps when available, and the dead-air gate trusts ffmpeg's
+  processed-media timecode over the claimed duration in both
+  directions.
+- **Non-UTF-8 bytes in a file name no longer crash `check`.** ffmpeg
+  echoes the name into stderr; strict UTF-8 decoding of that output
+  raised `UnicodeDecodeError` as a traceback. Subprocess output is now
+  decoded with replacement characters.
+
 ## [0.2.6] - 2026-12-02
 
 ### Fixed

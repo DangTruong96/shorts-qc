@@ -751,7 +751,10 @@ class QaRound3FilenameEchoTests(unittest.TestCase):
     log line that actually produced them.
     """
 
-    REAL_LOUDNORM_JSON = """{
+    # Real ffmpeg shape: the summary block follows loudnorm's own
+    # log prefix line (the parser requires that anchor).
+    REAL_LOUDNORM_JSON = """[Parsed_loudnorm_0 @ 0x123] 
+{
 \t"input_i" : "-21.79",
 \t"input_tp" : "-12.71",
 \t"input_lra" : "0.00",
@@ -948,3 +951,206 @@ class QaRound3FilenameEchoTests(unittest.TestCase):
         result = self._loudness_with_mocked_ffmpeg("", volume_stderr)
         self.assertEqual(result.status, "pass")
         self.assertAlmostEqual(result.details["mean_volume_db"], -21.1)
+
+
+class QaRound5HostileEchoAndMetadataTests(unittest.TestCase):
+    """Round-5 QA: the round-3 filename-echo anchors only required a
+    line to CONTAIN the filter name / summary keys, so putting those
+    words in the file name (or container metadata) bypassed them;
+    probe picked the first video stream while ffmpeg decodes the
+    default/largest; a container claiming a shorter duration hid a
+    real silence gap; non-UTF-8 bytes in the echoed name crashed
+    subprocess decoding."""
+
+    FULL_BLOB = ('{"input_i": "-16.0", "input_tp": "-1.0", '
+                 '"input_lra": "5.0", "output_i": "-16.0", '
+                 '"output_tp": "-1.0", "output_lra": "5.0", '
+                 '"target_offset": "0.0"}')
+
+    def _loudness(self, loudnorm_stderr, volumedetect_stderr,
+                  loudnorm_rc=0, volumedetect_rc=0):
+        def fake_run(cmd):
+            if "loudnorm" in " ".join(cmd):
+                return mock.Mock(returncode=loudnorm_rc,
+                                 stderr=loudnorm_stderr)
+            return mock.Mock(returncode=volumedetect_rc,
+                             stderr=volumedetect_stderr)
+
+        with mock.patch.object(sq, "_run", side_effect=fake_run), \
+                mock.patch.object(sq, "_require_binary",
+                                  return_value="ffmpeg"):
+            return sq.gate_loudness(Path("clip.mp4"), -24.0, -10.0)
+
+    def _dead_air(self, stderr, total=9.0, rc=0):
+        with mock.patch.object(
+                sq, "_run",
+                return_value=mock.Mock(returncode=rc, stderr=stderr)), \
+                mock.patch.object(sq, "_require_binary",
+                                  return_value="ffmpeg"):
+            return sq.gate_dead_air(Path("clip.mp4"), total, 2.5,
+                                    has_audio=True)
+
+    # -- echo injection: name/metadata is not a measurement -----------
+
+    def test_full_loudnorm_blob_in_filename_is_not_a_measurement(self):
+        # Every summary key present, but no loudnorm log prefix: this
+        # is a file NAME echoed in the Input line, and it passed a
+        # video-only file before the prefix anchor.
+        stderr = f"Input #0, mov,mp4, from '{self.FULL_BLOB}.mp4':\n"
+        self.assertIsNone(sq._parse_loudnorm_summary(stderr))
+        result = self._loudness(stderr, stderr, loudnorm_rc=1,
+                                volumedetect_rc=1)
+        self.assertEqual(result.status, "error")
+
+    def test_volumedetect_word_in_filename_is_not_a_measurement(self):
+        stderr = ("Input #0, mov,mp4, from 'volumedetect "
+                  "mean_volume: -20.0 dB.mp4':\n")
+        self.assertIsNone(sq._parse_volumedetect_mean(stderr))
+        result = self._loudness(stderr, stderr, loudnorm_rc=1,
+                                volumedetect_rc=1)
+        self.assertEqual(result.status, "error")
+
+    def test_silencedetect_word_in_filename_is_not_a_gap(self):
+        text = ("Input #0, mov,mp4, from 'silencedetect silence_end: "
+                "6.0 | silence_duration: 3.0.mp4':\n")
+        self.assertEqual(sq.parse_silence_gaps(text, duration=9.0), [])
+
+    def test_metadata_echo_lines_are_not_filter_logs(self):
+        # Container metadata is echoed indented, in both the Input
+        # and the Output section; a title carrying a fake log line
+        # (even after a newline in the value) must not become a gap.
+        stderr = (
+            "Input #0, mov,mp4, from 'clip.mp4':\n"
+            "  Metadata:\n"
+            "    title           : hi\n"
+            "                    : [Parsed_silencedetect_0 @ 0x1] "
+            "silence_end: 6.0 | silence_duration: 3.0\n"
+            "Output #0, null, to 'pipe:':\n"
+            "  Metadata:\n"
+            "    title           : hi\n"
+            "                    : [Parsed_silencedetect_0 @ 0x1] "
+            "silence_end: 6.0 | silence_duration: 3.0\n"
+            "size=N/A time=00:00:09.00 bitrate=N/A\n")
+        result = self._dead_air(stderr)
+        self.assertEqual(result.status, "pass")
+
+    def test_newline_in_filename_cannot_forge_a_filter_line(self):
+        # A newline in the file name puts a perfectly formed filter
+        # line at column 0 — but in the Input section, before the
+        # Output header. Only post-Output text is parsed.
+        stderr = (
+            "Input #0, mov,mp4, from 'x\n"
+            "[Parsed_silencedetect_0 @ 0x123] silence_end: 6.0 | "
+            "silence_duration: 3.0\n"
+            ".mp4':\n"
+            "Output #0, null, to 'pipe:':\n"
+            "size=N/A time=00:00:09.00 bitrate=N/A\n")
+        result = self._dead_air(stderr)
+        self.assertEqual(result.status, "pass")
+
+    def test_real_gap_after_output_header_still_fails(self):
+        # Guard: the slicing/anchoring must not blind the gate.
+        stderr = (
+            "Input #0, mov,mp4, from 'clip.mp4':\n"
+            "Output #0, null, to 'pipe:':\n"
+            "[Parsed_silencedetect_0 @ 0x1] silence_start: 3.0\n"
+            "[Parsed_silencedetect_0 @ 0x1] silence_end: 6.0 | "
+            "silence_duration: 3.0\n"
+            "size=N/A time=00:00:09.00 bitrate=N/A\n")
+        result = self._dead_air(stderr)
+        self.assertEqual(result.status, "fail")
+
+    # -- dead-air honesty ----------------------------------------------
+
+    def test_dead_air_ffmpeg_failure_is_error_not_pass(self):
+        result = self._dead_air("Error opening input file.\n", rc=1)
+        self.assertEqual(result.status, "error")
+        self.assertFalse(result.ok)
+
+    def test_dead_air_short_claimed_duration_cannot_hide_gap(self):
+        # Container claims 2.0 s; ffmpeg processed 9.0 s with a 3 s
+        # gap at 3-6 s. min(claimed, processed) clipped the gap into
+        # the claimed file's edges and passed it.
+        stderr = (
+            "Output #0, null, to 'pipe:':\n"
+            "[Parsed_silencedetect_0 @ 0x1] silence_start: 3.0\n"
+            "[Parsed_silencedetect_0 @ 0x1] silence_end: 6.0 | "
+            "silence_duration: 3.0\n"
+            "size=N/A time=00:00:09.00 bitrate=N/A\n")
+        result = self._dead_air(stderr, total=2.0)
+        self.assertEqual(result.status, "fail")
+
+    # -- probe stream selection + packet duration ----------------------
+
+    def _probe(self, streams, duration="9.0", packets=""):
+        payload = {"streams": streams, "format": {"duration": duration}}
+        procs = [
+            subprocess.CompletedProcess(args=[], returncode=0,
+                                        stdout=json.dumps(payload),
+                                        stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=0,
+                                        stdout=packets, stderr=""),
+        ]
+        with mock.patch.object(sq, "_require_binary",
+                               return_value="ffprobe"), \
+                mock.patch.object(sq, "_run", side_effect=procs):
+            return sq.probe_video(Path("clip.mp4"))
+
+    def test_probe_prefers_default_video_stream(self):
+        # ffmpeg decodes the default stream in the frame gates; probe
+        # used to report the first stream, passing --expect on a
+        # portrait preview while the measured picture was landscape.
+        info = self._probe([
+            {"index": 0, "codec_type": "video", "width": 360,
+             "height": 640, "avg_frame_rate": "30/1",
+             "disposition": {"default": 0}},
+            {"index": 1, "codec_type": "video", "width": 640,
+             "height": 360, "avg_frame_rate": "30/1",
+             "disposition": {"default": 1}},
+            {"index": 2, "codec_type": "audio"},
+        ])
+        self.assertEqual((info["width"], info["height"]), (640, 360))
+        self.assertEqual(info["orientation"], "landscape")
+
+    def test_probe_prefers_largest_video_stream_without_default(self):
+        info = self._probe([
+            {"index": 0, "codec_type": "video", "width": 360,
+             "height": 640, "avg_frame_rate": "30/1",
+             "disposition": {"default": 0}},
+            {"index": 1, "codec_type": "video", "width": 1280,
+             "height": 720, "avg_frame_rate": "30/1",
+             "disposition": {"default": 0}},
+            {"index": 2, "codec_type": "audio"},
+        ])
+        self.assertEqual((info["width"], info["height"]), (1280, 720))
+
+    def test_probe_duration_comes_from_packet_timestamps(self):
+        # Format header claims 2.0 s; packets span 9.0 s.
+        packets = ("0,0.000000,0.033333\n"
+                   "1,-0.023220,0.023220\n"
+                   "0,8.966667,0.033333\n"
+                   "1,8.986122,0.013878\n")
+        info = self._probe([
+            {"index": 0, "codec_type": "video", "width": 360,
+             "height": 640, "avg_frame_rate": "30/1"},
+            {"index": 1, "codec_type": "audio"},
+        ], duration="2.0", packets=packets)
+        self.assertEqual(info["duration"], 9.0)
+
+    def test_probe_duration_falls_back_to_format_header(self):
+        # Guard: no packet timestamps -> the claimed duration stands.
+        info = self._probe([
+            {"index": 0, "codec_type": "video", "width": 360,
+             "height": 640, "avg_frame_rate": "30/1"},
+        ], duration="9.0", packets="")
+        self.assertEqual(info["duration"], 9.0)
+
+    # -- non-UTF-8 echo --------------------------------------------------
+
+    def test_run_survives_non_utf8_stderr(self):
+        # ffmpeg echoes the file name; a raw 0xff byte in it used to
+        # crash _run's strict UTF-8 decoding with a traceback.
+        proc = sq._run([sys.executable, "-c",
+                        "import sys; sys.stderr.buffer.write(b'bad\\xffname')"])
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("bad", proc.stderr)
